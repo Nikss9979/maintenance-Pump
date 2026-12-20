@@ -259,7 +259,7 @@ page = st.sidebar.radio(
 st.sidebar.markdown("---")
 
 st.sidebar.info(
-    "Department Pump Maintenance System\n\n"
+    "Pump Maintenance System\n\n"
     "Service Interval: 250 Hours\n\n"
     "Advance Warning: 2 Weeks\n\n"
     "Total Pumps: 11"
@@ -275,7 +275,7 @@ if page == "Dashboard":
     st.title("⚙️ Pump Maintenance Dashboard")
 
     st.write(
-        "250-hour service forecasting for all 11 department pumps."
+        "250-hour service forecasting for all 11 pumps."
     )
 
     pumps = get_pumps()
