@@ -1,17 +1,20 @@
-
-import sqlite3
 import streamlit as st
+from streamlit_gsheets import GSheetsConnection
 import pandas as pd
-
 from datetime import date
 
 # =====================================
 # CONFIGURATION
 # =====================================
 
-DB_NAME = "pump_data.db"
 SERVICE_INTERVAL = 250
 WARNING_WEEKS = 2
+
+PUMPS_SHEET = "pumps"
+READINGS_SHEET = "readings"
+
+PUMPS_COLS = ["pump_id", "pump_name", "last_service_hours"]
+READINGS_COLS = ["pump_id", "reading_date", "meter_hours", "operator"]
 
 PUMP_NAMES = [
     "PU001",
@@ -24,119 +27,124 @@ PUMP_NAMES = [
     "PUS4215",
     "PUS4219",
     "PU043",
-    "PU42"
+    "PU42",
 ]
 
-
 # =====================================
-# DATABASE
+# GOOGLE SHEETS DATABASE
 # =====================================
 
-def connect():
-    return sqlite3.connect(DB_NAME)
+conn = st.connection("gsheets", type=GSheetsConnection)
 
 
-def create_database():
+def _read_sheet(sheet_name, columns):
+    df = conn.read(worksheet=sheet_name, ttl=0)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=columns)
+    df = df.dropna(how="all")
+    for col in columns:
+        if col not in df.columns:
+            df[col] = None
+    return df[columns]
 
-    conn = connect()
-    cursor = conn.cursor()
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS pumps (
-            pump_id INTEGER PRIMARY KEY,
-            pump_name TEXT NOT NULL UNIQUE,
-            last_service_hours REAL
-        )
-    """)
+def _write_sheet(sheet_name, df):
+    conn.update(worksheet=sheet_name, data=df)
+    st.cache_data.clear()
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS readings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            pump_id INTEGER,
-            reading_date TEXT,
-            meter_hours REAL,
-            operator TEXT,
-            UNIQUE(pump_id, reading_date),
-            FOREIGN KEY(pump_id) REFERENCES pumps(pump_id)
-        )
-    """)
 
-    conn.commit()
+def initialize_database():
+    pumps_df = _read_sheet(PUMPS_SHEET, PUMPS_COLS)
 
-    # Preserve existing pump IDs and readings.
-    # Rename existing pumps and add new pump.
+    existing_ids = set()
+    if not pumps_df.empty:
+        pumps_df["pump_id"] = pd.to_numeric(pumps_df["pump_id"], errors="coerce")
+        pumps_df = pumps_df.dropna(subset=["pump_id"])
+        pumps_df["pump_id"] = pumps_df["pump_id"].astype(int)
+        existing_ids = set(pumps_df["pump_id"].tolist())
+
+    updated = False
+    new_rows = []
     for i, pump_name in enumerate(PUMP_NAMES, start=1):
+        if i in existing_ids:
+            mask = pumps_df["pump_id"] == i
+            if pumps_df.loc[mask, "pump_name"].iloc[0] != pump_name:
+                pumps_df.loc[mask, "pump_name"] = pump_name
+                updated = True
+        else:
+            new_rows.append({
+                "pump_id": i,
+                "pump_name": pump_name,
+                "last_service_hours": None,
+            })
+            updated = True
 
-        cursor.execute("""
-            INSERT INTO pumps
-            (pump_id, pump_name, last_service_hours)
-            VALUES (?, ?, NULL)
+    if new_rows:
+        pumps_df = pd.concat([pumps_df, pd.DataFrame(new_rows)], ignore_index=True)
 
-            ON CONFLICT(pump_id)
-            DO UPDATE SET pump_name = excluded.pump_name
-        """, (i, pump_name))
-
-    conn.commit()
-    conn.close()
+    if updated:
+        pumps_df = pumps_df.sort_values("pump_id").reset_index(drop=True)
+        _write_sheet(PUMPS_SHEET, pumps_df)
 
 
 def get_pumps():
+    df = _read_sheet(PUMPS_SHEET, PUMPS_COLS)
+    if df.empty:
+        return []
+    df["pump_id"] = pd.to_numeric(df["pump_id"], errors="coerce").astype(int)
+    df["last_service_hours"] = pd.to_numeric(df["last_service_hours"], errors="coerce")
+    df = df.sort_values("pump_id")
 
-    conn = connect()
-
-    data = conn.execute("""
-        SELECT pump_id, pump_name, last_service_hours
-        FROM pumps
-        ORDER BY pump_id
-    """).fetchall()
-
-    conn.close()
-
-    return data
+    pumps = []
+    for _, row in df.iterrows():
+        last_srv = None if pd.isna(row["last_service_hours"]) else float(row["last_service_hours"])
+        pumps.append((int(row["pump_id"]), str(row["pump_name"]), last_srv))
+    return pumps
 
 
 def get_readings(pump_id):
+    df = _read_sheet(READINGS_SHEET, READINGS_COLS)
+    if df.empty:
+        return []
+    df["pump_id"] = pd.to_numeric(df["pump_id"], errors="coerce")
+    df["meter_hours"] = pd.to_numeric(df["meter_hours"], errors="coerce")
+    df["reading_date"] = df["reading_date"].astype(str)
+    df = df[df["pump_id"] == pump_id].copy()
+    if df.empty:
+        return []
 
-    conn = connect()
-
-    data = conn.execute("""
-        SELECT reading_date, meter_hours, operator
-        FROM readings
-        WHERE pump_id = ?
-        ORDER BY reading_date DESC, id DESC
-    """, (pump_id,)).fetchall()
-
-    conn.close()
-
-    return data
+    df = df.sort_values(by=["reading_date"], ascending=False)
+    return [
+        (str(row["reading_date"]), float(row["meter_hours"]), str(row["operator"]))
+        for _, row in df.iterrows()
+    ]
 
 
 def save_reading(pump_id, reading_date, hours, operator):
+    df = _read_sheet(READINGS_SHEET, READINGS_COLS)
+    if not df.empty:
+        dup = df[
+            (pd.to_numeric(df["pump_id"], errors="coerce") == pump_id)
+            & (df["reading_date"].astype(str) == str(reading_date))
+        ]
+        if not dup.empty:
+            raise ValueError("Duplicate date")
 
-    conn = connect()
-
-    conn.execute("""
-        INSERT INTO readings
-        (pump_id, reading_date, meter_hours, operator)
-        VALUES (?, ?, ?, ?)
-    """, (pump_id, reading_date, hours, operator))
-
-    conn.commit()
-    conn.close()
+    new_row = pd.DataFrame([{
+        "pump_id": int(pump_id),
+        "reading_date": str(reading_date),
+        "meter_hours": float(hours),
+        "operator": str(operator),
+    }])
+    df = pd.concat([df, new_row], ignore_index=True)
+    _write_sheet(READINGS_SHEET, df)
 
 
 def update_service_hours(pump_id, hours):
-
-    conn = connect()
-
-    conn.execute("""
-        UPDATE pumps
-        SET last_service_hours = ?
-        WHERE pump_id = ?
-    """, (hours, pump_id))
-
-    conn.commit()
-    conn.close()
+    df = _read_sheet(PUMPS_SHEET, PUMPS_COLS)
+    df["pump_id"] = pd.to_numeric(df["pump_id"], errors="coerce").astype(int)
+    df.loc[df["pump_id"] == pump_id, "last_service_hours"] = float(hours)
+    _write_sheet(PUMPS_SHEET, df)
 
 
 # =====================================
@@ -144,13 +152,10 @@ def update_service_hours(pump_id, hours):
 # =====================================
 
 def get_forecast(pump):
-
     pump_id, pump_name, last_service = pump
-
     readings = get_readings(pump_id)
 
     if not readings or last_service is None:
-
         return {
             "pump": pump_name,
             "status": "Needs data",
@@ -158,13 +163,12 @@ def get_forecast(pump):
             "previous": None,
             "weekly": None,
             "remaining": None,
-            "weeks": None
+            "weeks": None,
         }
 
     current_date, current_hours, operator = readings[0]
 
     if current_hours < last_service:
-
         return {
             "pump": pump_name,
             "status": "Check baseline",
@@ -172,7 +176,7 @@ def get_forecast(pump):
             "previous": None,
             "weekly": None,
             "remaining": None,
-            "weeks": None
+            "weeks": None,
         }
 
     used = current_hours - last_service
@@ -182,33 +186,21 @@ def get_forecast(pump):
     weeks = None
 
     if len(readings) >= 2:
-
         previous_date, previous_hours, _ = readings[1]
-
         days = (
             date.fromisoformat(current_date)
             - date.fromisoformat(previous_date)
         ).days
 
         if days > 0 and current_hours >= previous_hours:
-
-            weekly = (
-                (current_hours - previous_hours)
-                / days * 7
-            )
+            weekly = (current_hours - previous_hours) / days * 7
 
     if remaining <= 0:
-
         status = "Due now"
-
     elif weekly is None or weekly <= 0:
-
         status = "Needs more readings"
-
     else:
-
         weeks = remaining / weekly
-
         if weeks <= WARNING_WEEKS:
             status = "Due soon"
         else:
@@ -218,12 +210,10 @@ def get_forecast(pump):
         "pump": pump_name,
         "status": status,
         "current": current_hours,
-        "previous": (
-            readings[1][1] if len(readings) >= 2 else None
-        ),
+        "previous": readings[1][1] if len(readings) >= 2 else None,
         "weekly": weekly,
         "remaining": max(0, remaining),
-        "weeks": weeks
+        "weeks": weeks,
     }
 
 
@@ -234,10 +224,12 @@ def get_forecast(pump):
 st.set_page_config(
     page_title="Pump Maintenance Planner",
     page_icon="⚙️",
-    layout="wide"
+    layout="wide",
 )
 
-create_database()
+if "db_initialized" not in st.session_state:
+    initialize_database()
+    st.session_state["db_initialized"] = True
 
 
 # =====================================
@@ -252,8 +244,8 @@ page = st.sidebar.radio(
         "Dashboard",
         "Weekly Hour Readings",
         "Pump Details",
-        "Service History"
-    ]
+        "Service History",
+    ],
 )
 
 st.sidebar.markdown("---")
@@ -271,401 +263,5 @@ st.sidebar.info(
 # =====================================
 
 if page == "Dashboard":
-
     st.title("⚙️ Pump Maintenance Dashboard")
-
-    st.write(
-        "250-hour service forecasting for all 11 pumps."
-    )
-
-    pumps = get_pumps()
-
-    forecasts = [
-        get_forecast(pump)
-        for pump in pumps
-    ]
-
-    df = pd.DataFrame(forecasts)
-
-    due = (df["status"] == "Due now").sum()
-
-    soon = (df["status"] == "Due soon").sum()
-
-    not_due = (df["status"] == "Not due").sum()
-
-    missing = df["status"].isin([
-        "Needs data",
-        "Needs more readings",
-        "Check baseline"
-    ]).sum()
-
-    c1, c2, c3, c4 = st.columns(4)
-
-    c1.metric("Due Now", int(due))
-
-    c2.metric("Due Within 2 Weeks", int(soon))
-
-    c3.metric("Not Due", int(not_due))
-
-    c4.metric("Need Data", int(missing))
-
-    st.markdown("---")
-
-    st.subheader("All Pump Forecasts")
-
-    display = df.rename(columns={
-        "pump": "Pump",
-        "status": "Service Status",
-        "current": "Current Hours",
-        "previous": "Previous Hours",
-        "weekly": "Weekly Usage",
-        "remaining": "Hours Remaining",
-        "weeks": "Estimated Weeks"
-    })
-
-    st.dataframe(
-        display,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.markdown("---")
-
-    st.subheader("Service Alerts")
-
-    alerts = df[
-        df["status"].isin(["Due now", "Due soon"])
-    ]
-
-    if alerts.empty:
-
-        st.success("No pumps currently due for service.")
-
-    else:
-
-        for _, row in alerts.iterrows():
-
-            if row["status"] == "Due now":
-
-                st.error(
-                    f'{row["pump"]}: 250-hour service due.'
-                )
-
-            else:
-
-                st.warning(
-                    f'{row["pump"]}: Expected service in '
-                    f'{row["weeks"]:.1f} weeks.'
-                )
-
-
-# =====================================
-# WEEKLY HOUR READINGS
-# =====================================
-
-elif page == "Weekly Hour Readings":
-
-    st.title("Weekly Pump Hour Readings")
-
-    st.write(
-        "Enter the latest hour meter reading for each pump."
-    )
-
-    pumps = get_pumps()
-
-    pump_names = {
-        p[1]: p[0] for p in pumps
-    }
-
-    with st.form("reading_form"):
-
-        pump_name = st.selectbox(
-            "Select Pump",
-            list(pump_names.keys())
-        )
-
-        reading_date = st.date_input(
-            "Reading Date",
-            value=date.today()
-        )
-
-        meter_hours = st.number_input(
-            "Current Hour Meter Reading",
-            min_value=0.0,
-            step=1.0
-        )
-
-        operator = st.text_input(
-            "Operator / Person Entering Reading"
-        )
-
-        submitted = st.form_submit_button(
-            "Save Weekly Reading",
-            use_container_width=True
-        )
-
-    if submitted:
-
-        pump_id = pump_names[pump_name]
-
-        readings = get_readings(pump_id)
-
-        if not operator.strip():
-
-            st.error("Please enter the operator's name.")
-
-        elif readings and meter_hours < readings[0][1]:
-
-            st.error(
-                "New reading cannot be lower than "
-                "the previous meter reading."
-            )
-
-        elif readings and str(reading_date) <= readings[0][0]:
-
-            st.error(
-                "Reading date must be later than "
-                "the latest saved reading."
-            )
-
-        else:
-
-            try:
-
-                save_reading(
-                    pump_id,
-                    str(reading_date),
-                    meter_hours,
-                    operator.strip()
-                )
-
-                st.success(
-                    f"{pump_name} reading saved successfully!"
-                )
-
-                st.rerun()
-
-            except sqlite3.IntegrityError:
-
-                st.error(
-                    "A reading already exists for this pump "
-                    "on this date."
-                )
-
-    st.markdown("---")
-
-    st.subheader("Latest Saved Readings")
-
-    latest = []
-
-    for pump in pumps:
-
-        readings = get_readings(pump[0])
-
-        if readings:
-
-            latest.append({
-                "Pump": pump[1],
-                "Latest Date": readings[0][0],
-                "Current Hours": readings[0][1],
-                "Previous Hours": (
-                    readings[1][1]
-                    if len(readings) > 1 else None
-                ),
-                "Entered By": readings[0][2]
-            })
-
-    if latest:
-
-        st.dataframe(
-            pd.DataFrame(latest),
-            use_container_width=True,
-            hide_index=True
-        )
-
-    else:
-
-        st.info("No weekly readings entered yet.")
-
-
-# =====================================
-# PUMP DETAILS
-# =====================================
-
-elif page == "Pump Details":
-
-    st.title("Pump Details")
-
-    pumps = get_pumps()
-
-    pump_names = {
-        p[1]: p for p in pumps
-    }
-
-    selected = st.selectbox(
-        "Select Pump",
-        list(pump_names.keys())
-    )
-
-    pump = pump_names[selected]
-
-    forecast = get_forecast(pump)
-
-    st.subheader(selected)
-
-    a, b, c = st.columns(3)
-
-    a.metric(
-        "Current Hours",
-        forecast["current"]
-        if forecast["current"] is not None else "N/A"
-    )
-
-    b.metric(
-        "Hours Remaining",
-        forecast["remaining"]
-        if forecast["remaining"] is not None else "N/A"
-    )
-
-    c.metric(
-        "Weekly Usage",
-        round(forecast["weekly"], 1)
-        if forecast["weekly"] is not None else "N/A"
-    )
-
-    if forecast["weeks"] is not None:
-
-        st.metric(
-            "Estimated Weeks Until Service",
-            round(forecast["weeks"], 1)
-        )
-
-    st.markdown("---")
-
-    st.subheader("Update Last Service Reading")
-
-    st.write(
-        "Enter the meter reading recorded when "
-        "the last service was completed."
-    )
-
-    baseline = st.number_input(
-        "Last Service Meter Reading",
-        min_value=0.0,
-        value=float(pump[2] or 0),
-        step=1.0,
-        key=f"baseline_{pump[0]}"
-    )
-
-    if st.button("Save Service Baseline"):
-
-        if (
-            forecast["current"] is not None
-            and baseline > forecast["current"]
-        ):
-
-            st.error(
-                "Service baseline cannot exceed "
-                "the current meter reading."
-            )
-
-        else:
-
-            update_service_hours(
-                pump[0],
-                baseline
-            )
-
-            st.success("Service baseline updated.")
-
-            st.rerun()
-
-    st.markdown("---")
-
-    st.subheader("Meter Reading History")
-
-    readings = get_readings(pump[0])
-
-    if readings:
-
-        history = pd.DataFrame(
-            readings,
-            columns=[
-                "Date",
-                "Hour Meter",
-                "Entered By"
-            ]
-        )
-
-        st.dataframe(
-            history,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        chart_data = history.sort_values("Date")
-
-        st.line_chart(
-            chart_data.set_index("Date")["Hour Meter"]
-        )
-
-    else:
-
-        st.info("No readings recorded for this pump.")
-
-
-# =====================================
-# SERVICE HISTORY
-# =====================================
-
-elif page == "Service History":
-
-    st.title("Pump Service History")
-
-    pumps = get_pumps()
-
-    selected = st.selectbox(
-        "Select Pump",
-        [p[1] for p in pumps]
-    )
-
-    pump = next(
-        p for p in pumps
-        if p[1] == selected
-    )
-
-    readings = get_readings(pump[0])
-
-    st.subheader("Weekly Reading Audit Trail")
-
-    if readings:
-
-        history = pd.DataFrame(
-            readings,
-            columns=[
-                "Date",
-                "Meter Hours",
-                "Entered By"
-            ]
-        )
-
-        st.dataframe(
-            history,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        csv = history.to_csv(
-            index=False
-        ).encode("utf-8")
-
-        st.download_button(
-            "Download Reading History CSV",
-            csv,
-            file_name=f"{selected}_history.csv",
-            mime="text/csv"
-        )
-
-    else:
-
-        st.info("No history available.")
+    st.write("250-hour service forecasting for all 11 pumps.")
